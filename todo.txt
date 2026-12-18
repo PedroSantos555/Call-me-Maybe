@@ -1,0 +1,1 @@
+see about argparser, how to do UV by myself, etc
