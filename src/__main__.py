@@ -13,24 +13,29 @@ from src.models import FunctionCall, FunctionDefinition, PromptItem
 
 
 def load(path: str, schema: Any) -> Any:
-    """Read a JSON file and validate it against ``schema``.
+    """Read a JSON file and validate it against schema.
 
-    Raises:
+    Raises the following error:
         OSError: If the file cannot be read.
         ValueError: If it is not valid JSON or does not match the schema.
     """
+
     with open(path, encoding="utf-8-sig") as file:
         try:
             return TypeAdapter(schema).validate_python(json.load(file))
+
         except ValueError as exc:
             raise ValueError(f"{path}: {exc}") from None
 
 
 def run(args: argparse.Namespace) -> None:
     """Load the inputs, generate every call and write the output file."""
+
     functions: List[FunctionDefinition] = load(
         args.functions_definition, List[FunctionDefinition])
+
     prompts: List[PromptItem] = load(args.input, List[PromptItem])
+
     if not functions:
         raise ValueError("the function definition file is empty")
 
@@ -38,6 +43,7 @@ def run(args: argparse.Namespace) -> None:
     decoder = Decoder.load(Small_LLM_Model())
     header = decoder.encode(build_prompt(functions))
     calls: List[FunctionCall] = []
+
     for number, item in enumerate(prompts, 1):
         try:
             call = decoder.call(header, item.prompt, functions)
@@ -49,14 +55,18 @@ def run(args: argparse.Namespace) -> None:
               f"{json.dumps(call.parameters)}", flush=True)
 
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
+
     with open(args.output, "w", encoding="utf-8") as file:
         json.dump([c.model_dump() for c in calls], file, indent=2)
+
     print(f"Wrote {len(calls)} call(s) to {args.output}")
 
 
 def main() -> None:
     """Parse the arguments and run, turning every failure into a message."""
+
     parser = argparse.ArgumentParser(description="Function calling.")
+
     parser.add_argument("--functions_definition",
                         default="data/input/functions_definition.json")
     parser.add_argument("--input",

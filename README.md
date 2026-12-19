@@ -4,13 +4,13 @@
 
 ## Description
 
-**call me maybe** turns natural-language requests into function calls using a small language model (Qwen3-0.6B). Given *"What is the sum of 2 and 3?"*, it does not answer 5. It outputs which function to call and with what arguments:
+**call me maybe** recieves natural language requests and turns them into function calls using a small language model (Qwen3-0.6B). Given *"What is the sum of 2 and 3?"*, it does not answer 5. It outputs a function call in JSON format complete with arguments and values:
 
 ```json
 {"prompt": "What is the sum of 2 and 3?", "name": "fn_add_numbers", "parameters": {"a": 2.0, "b": 3.0}}
 ```
 
-A 0.6B model asked to write JSON often fails: it adds prose, invents function names, or uses the wrong types. This project uses **constrained decoding** instead, which steers generation token by token so that the output is always valid JSON matching the function definitions.
+A 0.6B model asked to write JSON usually fails at this task. It adds prose, invents function names, or uses the wrong types, even when asked explicitely to fit the format. This project uses **constrained decoding** instead, which steers generation token by token so that the output is always valid JSON matching the function definitions.
 
 | File | Role |
 |---|---|
@@ -57,10 +57,12 @@ The model writes one **token** at a time. At each step it returns a **logit** (s
 | Value | "can still grow" | "is complete" | closed by |
 |---|---|---|---|
 | function name | is a prefix of a defined name | is a defined name | `"` |
-| `string` | no `"` and no control characters | same | `"` |
+| `string` | `" ?(?:"CHAR*(?:\\(?:u[0-9a-fA-F]{0,3})?)?)?"` | `" ?"CHAR*"` | `"` |
 | `number` | `" ?-?(\d+(\.\d*)?)?"` | `" ?-?\d+(\.\d+)?"` | `,` or `}` |
 | `integer` | `" ?-?\d*"` | `" ?-?\d+"` | `,` or `}` |
 | `boolean` | a prefix of `true` / `false` | `true` or `false` | `,` or `}` |
+
+`CHAR` is one character of a JSON string: `[^"\\\x00-\x1f]` (anything except a quote, a backslash or a control character), a short escape `\\["\\/bfnrt]` (`\"`, `\\`, `\n`, …) or a Unicode escape `\\u[0-9a-fA-F]{4}`. A string value is therefore a real JSON string: its opening quote, then valid characters and escapes. "Can still grow" also accepts a trailing unfinished escape (`\` or `\u00`), because the model may write an escape over two tokens. After generation the closing quote is added and the text is decoded with `json.loads`, which turns `\\` into `\` and `\"` into `"`.
 
 At each step a token is allowed if:
 - the text plus the token can still grow into a valid value, or
@@ -68,32 +70,32 @@ At each step a token is allowed if:
 
 If only one token is allowed, the model is not called at all. The text of every token is known because the program reads the vocabulary file (`get_path_to_vocab_file()`) and decodes each token once at startup.
 
-Finally the values are converted (`float`, `int`, `bool`), checked by the pydantic `FunctionCall` model and written with `json.dump`, so the output file is always valid JSON.
+Finally the values are converted (`float`, `int`, `bool`, `json.loads` for strings), checked by the pydantic `FunctionCall` model and written with `json.dump`, so the output file is always valid JSON.
 
 ## Design decisions
 
 - **Simplicity over speed.** Allowed tokens are found by scanning the whole vocabulary in plain Python at each step (about 0.1–0.3 s per step), instead of precomputed numpy masks. The code is much shorter, but slower.
-- **The function is chosen by the model**, through its logits limited to the defined names. There are no keyword rules.
 - **Greedy decoding** (always the best allowed token) makes the output deterministic.
-- **Numbers may start with one space.** Qwen writes `": -2` as `":`, ` -`, `2`, so the forced key text stops at `:`. Without this, the model never produced negative numbers.
-- **Backslashes in strings are kept as written**, so a regex like `\d+` stays `\d+`. As a consequence, a string value cannot contain `"`.
 - **Chat-format prompt with two examples** that use made-up functions. They show the answer format and negative and decimal numbers, without revealing answers for the real functions.
 - **Every value is limited to 100 tokens**, so generation always stops.
 
 ## Performance
 
-On the 11 provided prompts:
+| | 11 provided prompts | 11 extra prompts (`new_data/`) |
+|---|---|---|
+| Function choice | 11/11 correct |  11/11 correct |
+| Fully correct arguments |  11/11 |  11/11 (Windows path with backslashes, quotes inside a string, `integer` and `boolean` functions) |
+| Valid JSON | 100% | 100% |
 
-| | Result |
-|---|---|
-| Function choice | 11/11 correct |
-| Fully correct arguments | 10/11 (the "asterisks" replacement came out as `" *"`) |
-| Valid JSON | 100%, by construction |
+The `new_data/` results are checked against `new_data/correction/function_calling_corrections.json`.
 
-The SDK recomputes the whole sequence on every call, so time grows with the number of model calls × prompt length, plus the vocabulary scans. On a GTX 1070, 23 test prompts took about 110 s. On a CPU it is several times slower.
+The SDK recomputes the whole sequence on every call, so time grows with the number of model calls × prompt length, plus the vocabulary scans. On 42 cluster PCs, the standard prompts take about 4 minutes from uv run to finish.
+
 
 ## Challenges
 
+- **Edge cases and babysitting the LLM** As more tests were made more and more edge cases where dicovered. The LLM often used tokens with extra spaces or punctuation that were hard to catch, or my constraining didn't properly deal with backslashes, etc. A lot of work went into fine tuning the generation process instead of using heavyhanded "bandaid solutions" specific to the problems I discovered in the 42 provided examples
+- **Efficiency and executing the required prompts within the time limit** I wanted to avoid more complicated, but faster solutions like using numpy masks, but it took a while and several small efficiency gains for this simpler form of generating answers to reach a speed I'm happy with.
 - **Negative numbers disappeared** (`-2.25` became `2.25`): a forced space token kept the model from writing ` -`. Fixed by letting numbers start with a space.
 - **Values ran until the token limit** (`foo|bar|bar|…`) when only an exact `"` could close a string, because the model wants to close with merged tokens like `",`. Fixed by accepting a closing character followed by `,`, `}` or spaces.
 - **Prompt choice:** plain and chat formats, with different examples, were compared on the provided prompts plus 12 extra ones. The chat format with two examples was the most accurate.
@@ -103,10 +105,10 @@ The SDK recomputes the whole sequence on every call, so time grows with the numb
 - The provided prompts, plus extra prompts with negative and decimal numbers, apostrophes, commas and punctuation in strings, and different phrasings.
 - A custom function file with `integer`, `boolean`, multi-parameter and zero-parameter functions.
 - Error cases: missing file, invalid JSON, a missing `prompt` key, an unsupported parameter type, and an empty function list. Each prints `Error: ...` and exits with code 1.
-- The output file is parsed again with `json.load`.
+- The output is parsed again with `json.load` to verify that it's compliant.
 - `make lint` and `make lint-strict` pass.
 
-**Known limitations:** the small model sometimes picks a well-formed but wrong value (`" *"` for "asterisks", `" "` for "remove all spaces"); an empty prompt still produces a call; string values cannot contain `"`; only `number`, `integer`, `string` and `boolean` parameters are supported.
+**Known limitations:** the small model sometimes picks a well-formed but wrong value (`" *"` for "asterisks", `" "` for "remove all spaces"); an empty prompt still produces a call; string values cannot contain `"`; only `number`, `integer`, `string` and `boolean` parameters are supported. This however is relatively rare in my experience.
 
 ## Example usage
 
@@ -123,12 +125,12 @@ Error: [Errno 2] No such file or directory: 'missing.json'
 
 ## Resources
 
-- Qwen3 model card: https://huggingface.co/Qwen/Qwen3-0.6B
+- Qwen3 documentation: https://huggingface.co/Qwen/Qwen3-0.6B
 - Hugging Face, "Generation strategies": https://huggingface.co/docs/transformers/generation_strategies
-- Willard & Louf, *Efficient Guided Generation for Large Language Models* (2023): https://arxiv.org/abs/2307.09702
 - JSON specification: https://www.json.org
-- Pydantic documentation: https://docs.pydantic.dev
-- uv documentation: https://docs.astral.sh/uv/
+- Constrained Decoding Explained - Engineering Insider YT https://www.youtube.com/watch?v=zf26-YNA9Cc
+- Faster LLMs: Accelerate Inference - IBM technology YT https://www.youtube.com/watch?v=VkWlLSTdHs8&t=141s
+- Inference and Generation - LM-Kit https://docs.lm-kit.com/lm-kit-net/guides/glossary/logits.html#
 
 ### Use of AI
-AI (Claude) was used to explain constrained decoding and the subject. It also wrote the implementation (all files in `src/`), the configuration files and this README, and ran the experiments and tests described above. The code was then reviewed to be able to explain and modify every part of it.
+AI (Claude) was used extensively both in the learning process and in drafting this Read me. It helped me a lot with understanding the coding/decoding process and giving me tips on how to gain efficiency and avoid edge cases with my preffered methods. Even little things like learning concise regex for the type patterns.
